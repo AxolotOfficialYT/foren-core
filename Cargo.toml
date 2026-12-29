@@ -1,6 +1,6 @@
 [package]
 name = "foren-core"
-version = "0.45.0"
+version = "0.46.0"
 edition = "2021"
 description = "From-scratch browser engine core for Foren: URL, HTTP, HTML, CSS, layout and form validation"
 license = "LicenseRef-PolyForm-Noncommercial-1.0.0"

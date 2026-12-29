@@ -23,7 +23,7 @@ pub const MAX_DECOMPRESSED_SIZE: usize = 32 * 1024 * 1024;
 pub const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
 const ACCEPT_ENCODING: &str = "gzip, deflate, br";
 const DEFAULT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
-const USER_AGENT: &str = "Foren/0.45";
+const USER_AGENT: &str = "Foren/0.46";
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -2050,6 +2050,9 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
     pub timeout: Duration,
     pub max_redirects: usize,
+    /// Whether redirect responses are followed automatically. When false the
+    /// first redirect response is returned as-is (used by fetch redirect modes).
+    pub follow_redirects: bool,
     /// Cookie selection policy applied on every redirect hop.
     pub cookie_policy: CookiePolicy,
 }
@@ -2063,6 +2066,7 @@ impl HttpRequest {
             body: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
             max_redirects: MAX_REDIRECTS,
+            follow_redirects: true,
             cookie_policy: CookiePolicy::Unrestricted,
         }
     }
@@ -2093,6 +2097,11 @@ impl HttpRequest {
 
     pub fn max_redirects(mut self, max_redirects: usize) -> Self {
         self.max_redirects = max_redirects;
+        self
+    }
+
+    pub fn follow_redirects(mut self, follow: bool) -> Self {
+        self.follow_redirects = follow;
         self
     }
 }
@@ -2188,7 +2197,7 @@ pub fn fetch_request(
             alive,
             &req.cookie_policy,
         )?;
-        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308) && req.follow_redirects {
             if let Some(location) = response.header("location") {
                 let next = current
                     .join(location.trim())
@@ -2243,6 +2252,7 @@ pub fn fetch_with_options(
         body: body.to_vec(),
         timeout,
         max_redirects: MAX_REDIRECTS,
+        follow_redirects: true,
         cookie_policy: CookiePolicy::Unrestricted,
     };
     fetch_request(&req, alive)
@@ -2286,6 +2296,7 @@ pub fn fetch_with_cancellable(
         body: Vec::new(),
         timeout,
         max_redirects,
+        follow_redirects: true,
         cookie_policy: CookiePolicy::Unrestricted,
     };
     fetch_request(&req, alive)

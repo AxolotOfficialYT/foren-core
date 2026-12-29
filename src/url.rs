@@ -38,117 +38,65 @@ pub struct Url {
     pub has_authority: bool,
     pub username: String,
     pub password: Option<String>,
+    /// True for non-special schemes whose path is opaque (cannot be a base).
+    pub opaque_path: bool,
 }
 
 impl Url {
     pub fn parse(input: &str) -> Result<Self, UrlError> {
-        let input = input.trim();
-        if input.is_empty() {
-            return Err(UrlError::Empty);
-        }
-        let (scheme, rest) = input.split_once(':').ok_or(UrlError::MissingScheme)?;
-        if !is_valid_scheme(scheme) {
-            return Err(UrlError::InvalidScheme);
-        }
-        let scheme = scheme.to_ascii_lowercase();
-        let special = is_special_scheme(&scheme);
-
-        let normalized_rest = if special {
-            Some(normalize_special_rest(rest, &scheme))
-        } else {
-            None
-        };
-        let rest = normalized_rest.as_deref().unwrap_or(rest);
-
-        if let Some(after) = rest.strip_prefix("//") {
-            let authority_end = after
-                .find(|c| matches!(c, '/' | '?' | '#'))
-                .unwrap_or(after.len());
-            let authority = &after[..authority_end];
-            let tail = &after[authority_end..];
-            let (username, password, host, port) = if authority.is_empty() && scheme == "file" {
-                (String::new(), None, String::new(), None)
-            } else {
-                parse_authority(authority)?
-            };
-            if host.is_empty() && matches!(scheme.as_str(), "http" | "https") {
-                return Err(UrlError::InvalidHost);
-            }
-            let (path, query, fragment) = parse_tail(tail, true);
-            let path = encode_url_part(&path, EncodePart::Path);
-            let query = query.map(|q| {
-                encode_url_part(
-                    &q,
-                    EncodePart::Query {
-                        special: is_special_scheme(&scheme),
-                    },
-                )
-            });
-            let fragment = fragment.map(|f| encode_url_part(&f, EncodePart::Fragment));
-            Ok(Url {
-                scheme,
-                host,
-                port,
-                path,
-                query,
-                fragment,
-                has_authority: true,
-                username,
-                password,
-            })
-        } else {
-            let (path, query, fragment) = parse_tail(rest, false);
-            if path.is_empty() && query.is_none() && fragment.is_none() {
-                return Err(UrlError::InvalidUrl);
-            }
-            // Opaque (no-authority) paths such as `data:`/`blob:` use the
-            // minimal C0-control percent-encode set, preserving punctuation.
-            let path = encode_url_part(&path, EncodePart::Opaque);
-            let query = query.map(|q| {
-                encode_url_part(
-                    &q,
-                    EncodePart::Query {
-                        special: is_special_scheme(&scheme),
-                    },
-                )
-            });
-            let fragment = fragment.map(|f| encode_url_part(&f, EncodePart::Fragment));
-            Ok(Url {
-                scheme,
-                host: String::new(),
-                port: None,
-                path,
-                query,
-                fragment,
-                has_authority: false,
-                username: String::new(),
-                password: None,
-            })
-        }
+        parse_url(input, None)
     }
 
     pub fn is_default_port(&self) -> bool {
-        matches!(
-            (self.scheme.as_str(), self.port),
-            ("http", Some(80))
-                | ("https", Some(443))
-                | ("ws", Some(80))
-                | ("wss", Some(443))
-                | ("ftp", Some(21))
-        )
+        is_default_port(&self.scheme, self.port)
     }
 
     pub fn effective_port(&self) -> Option<u16> {
-        self.port.or(match self.scheme.as_str() {
-            "http" | "ws" => Some(80),
-            "https" | "wss" => Some(443),
-            "ftp" => Some(21),
-            _ => None,
-        })
+        self.port.or(default_port(&self.scheme))
     }
 
-    /// Parsed query string pairs, with `+` treated as space and percent
-    /// escapes decoded. Empty query yields an empty list.
+    pub fn port_string(&self) -> String {
+        match self.port {
+            Some(p) if !self.is_default_port() => p.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn serialized_host(&self) -> String {
+        let port = self.port_string();
+        if port.is_empty() {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, port)
+        }
+    }
+
+    /// Serialized pathname (same as the WHATWG `pathname` getter).
+    pub fn pathname(&self) -> String {
+        self.path.clone()
+    }
+
+    pub fn origin(&self) -> Option<String> {
+        match self.scheme.as_str() {
+            "http" | "https" | "ws" | "wss" | "ftp" => {
+                if self.host.is_empty() {
+                    None
+                } else {
+                    Some(format!("{}://{}", self.scheme, self.serialized_host()))
+                }
+            }
+            "blob" => {
+                let inner = Url::parse(&self.path).ok()?;
+                if matches!(inner.scheme.as_str(), "http" | "https") {
+                    inner.origin()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn query_pairs(&self) -> Vec<(String, String)> {
         match &self.query {
             Some(q) => query_pairs(q),
@@ -158,10 +106,7 @@ impl Url {
 
     /// Value for the HTTP `Host` header.
     pub fn host_header(&self) -> String {
-        match self.port {
-            Some(p) if !self.is_default_port() => format!("{}:{}", self.host, p),
-            _ => self.host.clone(),
-        }
+        self.serialized_host()
     }
 
     /// Path + query, as sent in the HTTP request line.
@@ -182,79 +127,293 @@ impl Url {
 
     /// Resolve a possibly-relative reference against this URL.
     pub fn join(&self, reference: &str) -> Result<Url, UrlError> {
-        let reference = reference.trim();
-        if reference.is_empty() {
-            let mut u = self.clone();
-            u.fragment = None;
-            return Ok(u);
+        parse_url(reference, Some(self))
+    }
+
+    /// WHATWG URL component setters (used by the JS prelude).
+    pub fn set_component(&mut self, component: &str, value: &str) {
+        match component {
+            "protocol" => self.set_protocol(value),
+            "username" => self.set_username(value),
+            "password" => self.set_password(value),
+            "host" => self.set_host(value),
+            "hostname" => self.set_hostname(value),
+            "port" => self.set_port(value),
+            "pathname" => self.set_pathname(value),
+            "search" => self.set_search(value),
+            "hash" => self.set_hash(value),
+            _ => {}
         }
-        let special = is_special_scheme(&self.scheme);
-        let normalized_reference: Option<String> = if special && reference.contains('\\') {
-            let cut = reference
-                .find(|c| c == '?' || c == '#')
-                .unwrap_or(reference.len());
-            let (prefix, suffix) = reference.split_at(cut);
-            Some(format!("{}{}", prefix.replace('\\', "/"), suffix))
-        } else {
+    }
+
+    fn can_have_credentials(&self) -> bool {
+        self.has_authority && !self.host.is_empty() && self.scheme != "file"
+    }
+
+    fn set_protocol(&mut self, value: &str) {
+        let value = remove_tabs_newlines(value);
+        let mut input = value;
+        if !input.ends_with(':') {
+            input.push(':');
+        }
+        let Some(colon) = input.find(':') else { return };
+        let scheme = &input[..colon];
+        if scheme.is_empty() || !is_valid_scheme(scheme) {
+            return;
+        }
+        // Anything after the colon must not be present in the state-override
+        // scheme parse (the colon terminates it).
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme == self.scheme {
+            return;
+        }
+        let old_special = is_special_scheme(&self.scheme);
+        let new_special = is_special_scheme(&scheme);
+        if old_special != new_special {
+            return;
+        }
+        let has_credentials = !self.username.is_empty()
+            || self.password.as_deref().is_some_and(|p| !p.is_empty());
+        if scheme == "file" {
+            if has_credentials || self.port.is_some() || self.host.is_empty() {
+                return;
+            }
+        } else if self.scheme == "file" && self.host.is_empty() {
+            return;
+        }
+        self.scheme = scheme;
+        if self.port == default_port(&self.scheme) {
+            self.port = None;
+        }
+        self.sync_opaque_flag();
+    }
+
+    fn set_username(&mut self, value: &str) {
+        if !self.can_have_credentials() {
+            return;
+        }
+        self.username = encode_str(value, EncodeSet::Userinfo);
+    }
+
+    fn set_password(&mut self, value: &str) {
+        if !self.can_have_credentials() {
+            return;
+        }
+        let encoded = encode_str(value, EncodeSet::Userinfo);
+        self.password = if encoded.is_empty() {
             None
-        };
-        let reference = normalized_reference.as_deref().unwrap_or(reference);
-        if has_uri_scheme(reference) {
-            return Url::parse(reference);
-        }
-        if let Some(rest) = reference.strip_prefix("//") {
-            return Url::parse(&format!("{}:{}", self.scheme, format!("//{rest}")));
-        }
-
-        let (before_frag, fragment) = match reference.split_once('#') {
-            Some((a, b)) => (a, Some(b.to_string())),
-            None => (reference, None),
-        };
-        let (ref_path, ref_query) = match before_frag.split_once('?') {
-            Some((a, b)) => (a, Some(b.to_string())),
-            None => (before_frag, None),
-        };
-
-        let (path, query) = if ref_path.is_empty() {
-            (self.path.clone(), ref_query.or_else(|| self.query.clone()))
-        } else if ref_path.starts_with('/') {
-            (normalize_path(ref_path), ref_query)
         } else {
-            let base = if self.path.is_empty() {
-                "/".to_string()
-            } else {
-                self.path.clone()
-            };
-            let dir = match base.rfind('/') {
-                Some(idx) => &base[..=idx],
-                None => "/",
-            };
-            (
-                normalize_path(&format!("{dir}{ref_path}")),
-                ref_query,
-            )
+            Some(encoded)
         };
+    }
 
-        let path = encode_url_part(&path, EncodePart::Path);
-        let query = query.map(|q| {
-            encode_url_part(
-                &q,
-                EncodePart::Query { special },
-            )
-        });
-        let fragment = fragment.map(|f| encode_url_part(&f, EncodePart::Fragment));
+    fn set_host(&mut self, value: &str) {
+        if self.opaque_path {
+            return;
+        }
+        let value = remove_tabs_newlines(value);
+        let special = is_special_scheme(&self.scheme);
+        let cut = value
+            .find(|c| matches!(c, '/' | '?' | '#') || (special && c == '\\'))
+            .unwrap_or(value.len());
+        let value = &value[..cut];
+        if self.scheme == "file" {
+            if has_port_colon(value) || value.contains('@') {
+                return;
+            }
+            let host = if value.is_empty() {
+                String::new()
+            } else {
+                let Ok(host) = parse_host(value, true, true) else {
+                    return;
+                };
+                normalize_localhost_if_file(host, "file")
+            };
+            self.host = host;
+            self.port = None;
+            self.has_authority = true;
+            return;
+        }
+        if !special && value.starts_with(':') {
+            return;
+        }
+        let Some((host_raw, port_raw)) = split_host_port(value) else {
+            return;
+        };
+        let Ok(host) = parse_host(host_raw, special, false) else {
+            return;
+        };
+        if host.is_empty() {
+            if special {
+                return;
+            }
+            let has_creds = !self.username.is_empty()
+                || self.password.as_deref().is_some_and(|p| !p.is_empty());
+            if has_creds || self.port.is_some() {
+                return;
+            }
+        }
+        let port = match port_raw {
+            None | Some("") => self.port,
+            Some(p) => {
+                let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if digits.is_empty() {
+                    self.port
+                } else if let Ok(v) = digits.parse::<u32>() {
+                    if v <= 65535 {
+                        let port = v as u16;
+                        if default_port(&self.scheme) == Some(port) {
+                            None
+                        } else {
+                            Some(port)
+                        }
+                    } else {
+                        self.port
+                    }
+                } else {
+                    self.port
+                }
+            }
+        };
+        self.host = host;
+        self.has_authority = true;
+        self.port = port;
+    }
 
-        Ok(Url {
-            scheme: self.scheme.clone(),
-            host: self.host.clone(),
-            port: self.port,
-            path,
-            query,
-            fragment,
-            has_authority: self.has_authority,
-            username: self.username.clone(),
-            password: self.password.clone(),
-        })
+    fn set_hostname(&mut self, value: &str) {
+        if self.opaque_path {
+            return;
+        }
+        let value = remove_tabs_newlines(value);
+        let special = is_special_scheme(&self.scheme);
+        let cut = value
+            .find(|c| matches!(c, '/' | '?' | '#') || (special && c == '\\'))
+            .unwrap_or(value.len());
+        let value = &value[..cut];
+        if self.scheme == "file" {
+            if has_port_colon(value) || value.contains('@') {
+                return;
+            }
+            let host = if value.is_empty() {
+                String::new()
+            } else {
+                let Ok(host) = parse_host(value, true, true) else {
+                    return;
+                };
+                normalize_localhost_if_file(host, "file")
+            };
+            self.host = host;
+            self.port = None;
+            self.has_authority = true;
+            return;
+        }
+        if has_port_colon(value) {
+            return;
+        }
+        let Ok(host) = parse_host(value, special, false) else {
+            return;
+        };
+        if host.is_empty() {
+            if special {
+                return;
+            }
+            let has_creds = !self.username.is_empty()
+                || self.password.as_deref().is_some_and(|p| !p.is_empty());
+            if has_creds || self.port.is_some() {
+                return;
+            }
+        }
+        self.host = host;
+        self.has_authority = true;
+    }
+
+    fn set_port(&mut self, value: &str) {
+        if self.opaque_path || !self.has_authority || self.host.is_empty() || self.scheme == "file" {
+            return;
+        }
+        if value.is_empty() {
+            self.port = None;
+            return;
+        }
+        let value = remove_tabs_newlines(value);
+        if value.is_empty() {
+            return;
+        }
+        let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return;
+        }
+        let Ok(port) = digits.parse::<u32>() else { return };
+        if port > 65535 {
+            return;
+        }
+        let port = port as u16;
+        self.port = if default_port(&self.scheme) == Some(port) {
+            None
+        } else {
+            Some(port)
+        };
+    }
+
+    fn set_pathname(&mut self, value: &str) {
+        if self.opaque_path {
+            return;
+        }
+        let value = remove_tabs_newlines(value);
+        let special = is_special_scheme(&self.scheme);
+        if value.is_empty() {
+            if special {
+                self.path = "/".to_string();
+            } else if self.has_authority {
+                self.path = String::new();
+            } else if self.path.starts_with('/') {
+                self.path = "/".to_string();
+            }
+            return;
+        }
+        let mut raw = if special {
+            value.replace('\\', "/")
+        } else {
+            value
+        };
+        if !raw.starts_with('/') {
+            raw.insert(0, '/');
+        }
+        let normalized = normalize_path(&raw);
+        self.path = encode_str(&normalized, EncodeSet::Path);
+    }
+
+    fn set_search(&mut self, value: &str) {
+        let value = remove_tabs_newlines(value);
+        if value.is_empty() {
+            self.query = None;
+            return;
+        }
+        let q = value.strip_prefix('?').unwrap_or(&value);
+        let special = is_special_scheme(&self.scheme);
+        self.query = Some(encode_str(
+            q,
+            if special { EncodeSet::SpecialQuery } else { EncodeSet::Query },
+        ));
+    }
+
+    fn set_hash(&mut self, value: &str) {
+        let value = remove_tabs_newlines(value);
+        if value.is_empty() {
+            self.fragment = None;
+            return;
+        }
+        let f = value.strip_prefix('#').unwrap_or(&value);
+        if f.is_empty() {
+            self.fragment = Some(String::new());
+        } else {
+            self.fragment = Some(encode_str(f, EncodeSet::Fragment));
+        }
+    }
+
+    fn sync_opaque_flag(&mut self) {
+        let special = is_special_scheme(&self.scheme);
+        self.opaque_path = !special && !self.has_authority && !self.path.starts_with('/');
     }
 }
 
@@ -263,10 +422,13 @@ impl fmt::Display for Url {
         write!(f, "{}:", self.scheme)?;
         if self.has_authority {
             write!(f, "//")?;
-            if !self.username.is_empty() || self.password.is_some() {
+            let has_pass = self.password.as_deref().is_some_and(|p| !p.is_empty());
+            if !self.username.is_empty() || has_pass {
                 write!(f, "{}", self.username)?;
-                if let Some(password) = &self.password {
-                    write!(f, ":{password}")?;
+                if has_pass {
+                    if let Some(password) = &self.password {
+                        write!(f, ":{password}")?;
+                    }
                 }
                 write!(f, "@")?;
             }
@@ -283,6 +445,9 @@ impl fmt::Display for Url {
             } else {
                 write!(f, "{}", self.path)?;
             }
+        } else if !self.opaque_path && self.path.starts_with("//") {
+            // Avoid serializing a hostless path as a network-path reference.
+            write!(f, "/.{}", self.path)?;
         } else {
             write!(f, "{}", self.path)?;
         }
@@ -446,13 +611,6 @@ fn is_valid_scheme(scheme: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-fn has_uri_scheme(input: &str) -> bool {
-    let Some((scheme, _)) = input.split_once(':') else {
-        return false;
-    };
-    !scheme.is_empty() && is_valid_scheme(scheme)
-}
-
 fn looks_like_host(input: &str) -> bool {
     if input.contains(char::is_whitespace) {
         return false;
@@ -483,75 +641,74 @@ fn looks_like_host(input: &str) -> bool {
     false
 }
 
-fn is_special_scheme(scheme: &str) -> bool {
-    matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp" | "file")
-}
 
-/// Normalize a special-scheme URL rest: backslashes in authority/path become
-/// slashes, and an authority is implied if the usual `//` is missing.
-fn normalize_special_rest(rest: &str, scheme: &str) -> String {
-    let cut = rest
-        .find(|c| c == '?' || c == '#')
-        .unwrap_or(rest.len());
-    let (prefix, suffix) = rest.split_at(cut);
-    let mut normalized = if prefix.contains('\\') {
-        prefix.replace('\\', "/")
-    } else {
-        prefix.to_string()
-    };
-    if matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp") {
-        if !normalized.starts_with('/') {
-            normalized.insert_str(0, "//");
-        } else if !normalized.starts_with("//") {
-            normalized.insert_str(0, "/");
-        }
-    } else if scheme == "file" && !normalized.starts_with("//") {
-        // file:/path and file:path both mean file:///path (empty host).
-        if normalized.starts_with('/') {
-            normalized.insert_str(0, "//");
-        } else {
-            normalized.insert_str(0, "///");
-        }
-    }
-    normalized.push_str(suffix);
-    normalized
-}
-
-enum EncodePart {
-    Path,
-    Query { special: bool },
+#[derive(Clone, Copy)]
+enum EncodeSet {
+    C0,
     Fragment,
+    Query,
+    SpecialQuery,
+    Path,
+    Userinfo,
     Opaque,
 }
 
-fn encode_url_part(input: &str, part: EncodePart) -> String {
+fn encode_str(input: &str, set: EncodeSet) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for &byte in input.as_bytes() {
-        let encode = match part {
-            EncodePart::Path => {
-                byte <= 0x20
-                    || byte == 0x7F
-                    || byte >= 0x80
+        let encode = match set {
+            EncodeSet::C0 => byte <= 0x1F || byte > 0x7E,
+            EncodeSet::Fragment => {
+                byte <= 0x1F
+                    || byte > 0x7E
+                    || matches!(byte, b' ' | b'"' | b'<' | b'>' | b'`')
+            }
+            EncodeSet::Query => {
+                byte <= 0x1F
+                    || byte > 0x7E
+                    || matches!(byte, b' ' | b'"' | b'#' | b'<' | b'>')
+            }
+            EncodeSet::SpecialQuery => {
+                byte <= 0x1F
+                    || byte > 0x7E
+                    || matches!(byte, b' ' | b'"' | b'#' | b'<' | b'>' | b'\'')
+            }
+            EncodeSet::Path => {
+                byte <= 0x1F
+                    || byte > 0x7E
                     || matches!(
                         byte,
-                        b'"' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}'
+                        b' ' | b'"' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}'
                     )
             }
-            EncodePart::Query { special } => {
-                byte <= 0x20
-                    || byte == 0x7F
-                    || byte >= 0x80
-                    || matches!(byte, b'"' | b'#' | b'<' | b'>')
-                    || (special && byte == b'\'')
+            EncodeSet::Userinfo => {
+                byte <= 0x1F
+                    || byte > 0x7E
+                    || matches!(
+                        byte,
+                        b' '
+                            | b'"'
+                            | b'#'
+                            | b'<'
+                            | b'>'
+                            | b'?'
+                            | b'^'
+                            | b'`'
+                            | b'{'
+                            | b'}'
+                            | b'/'
+                            | b':'
+                            | b';'
+                            | b'='
+                            | b'@'
+                            | b'['
+                            | b'\\'
+                            | b']'
+                            | b'|'
+                    )
             }
-            EncodePart::Fragment => {
-                byte <= 0x20
-                    || byte == 0x7F
-                    || byte >= 0x80
-                    || matches!(byte, b'"' | b'<' | b'>' | b'`')
-            }
-            EncodePart::Opaque => byte <= 0x20 || byte == 0x7F || byte >= 0x80,
+            EncodeSet::Opaque => byte <= 0x1F || byte > 0x7E,
         };
         if encode {
             out.push('%');
@@ -564,12 +721,577 @@ fn encode_url_part(input: &str, part: EncodePart) -> String {
     out
 }
 
-fn parse_authority(
-    authority: &str,
-) -> Result<(String, Option<String>, String, Option<u16>), UrlError> {
-    if authority.contains(char::is_whitespace) || authority.contains(char::is_control) {
+fn is_special_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp" | "file")
+}
+
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    }
+}
+
+fn is_default_port(scheme: &str, port: Option<u16>) -> bool {
+    matches!(port, Some(p) if default_port(scheme) == Some(p))
+}
+
+fn remove_tabs_newlines(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| c != '\t' && c != '\n' && c != '\r')
+        .collect()
+}
+
+fn preprocess_input(input: &str, trim_edges: bool) -> String {
+    let mut s = input;
+    if trim_edges {
+        s = s.trim_matches(|c: char| (c as u32) <= 0x20);
+    }
+    remove_tabs_newlines(s)
+}
+
+fn scan_scheme(input: &str) -> Option<(String, usize)> {
+    let mut chars = input.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    for (idx, c) in chars {
+        if c == ':' {
+            return Some((input[..idx].to_ascii_lowercase(), idx + 1));
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_url(raw: &str, base: Option<&Url>) -> Result<Url, UrlError> {
+    let trimmed = raw.trim_matches(|c: char| (c as u32) <= 0x20);
+    if trimmed.is_empty() {
+        if let Some(base) = base {
+            if base.opaque_path {
+                return Err(UrlError::InvalidUrl);
+            }
+            let mut u = base.clone();
+            u.fragment = None;
+            return Ok(u);
+        }
+        return Err(UrlError::Empty);
+    }
+    let input = preprocess_input(raw, true);
+    if let Some((scheme, rest_idx)) = scan_scheme(&input) {
+        let rest = &input[rest_idx..];
+        if let Some(base) = base {
+            if base.scheme == scheme && is_special_scheme(&scheme) {
+                return parse_relative(rest, base, true);
+            }
+        }
+        return parse_absolute(&scheme, rest);
+    }
+    // No scheme.
+    if let Some(base) = base {
+        return parse_relative(&input, base, false);
+    }
+    // Preserve the historical error distinctions for the address bar / tests.
+    if input.contains(':') {
+        Err(UrlError::InvalidScheme)
+    } else {
+        Err(UrlError::MissingScheme)
+    }
+}
+
+fn parse_relative(rest: &str, base: &Url, _scheme_equal: bool) -> Result<Url, UrlError> {
+    let special = is_special_scheme(&base.scheme);
+    if base.scheme == "file" {
+        return parse_file(rest, Some(base));
+    }
+    if base.opaque_path {
+        if let Some(frag) = rest.strip_prefix('#') {
+            let mut u = base.clone();
+            u.fragment = Some(encode_str(
+                &remove_tabs_newlines(frag),
+                EncodeSet::Fragment,
+            ));
+            return Ok(u);
+        }
+        return Err(UrlError::InvalidUrl);
+    }
+    if rest.is_empty() {
+        let mut u = base.clone();
+        u.fragment = None;
+        return Ok(u);
+    }
+    if let Some(frag) = rest.strip_prefix('#') {
+        let mut u = base.clone();
+        u.fragment = Some(encode_str(
+            &remove_tabs_newlines(frag),
+            EncodeSet::Fragment,
+        ));
+        return Ok(u);
+    }
+    if let Some(q) = rest.strip_prefix('?') {
+        let (q, frag) = split_hash(q);
+        let mut u = base.clone();
+        u.query = Some(encode_str(
+            &remove_tabs_newlines(q),
+            if special {
+                EncodeSet::SpecialQuery
+            } else {
+                EncodeSet::Query
+            },
+        ));
+        u.fragment = frag.map(|f| encode_str(&remove_tabs_newlines(f), EncodeSet::Fragment));
+        return Ok(u);
+    }
+
+    // Network-path reference (//host/path, or backslash variants for special).
+    let network_path = rest.starts_with("//")
+        || (special && rest.starts_with("\\\\"))
+        || (special
+            && rest.len() >= 2
+            && matches!(rest.as_bytes()[0], b'/' | b'\\')
+            && matches!(rest.as_bytes()[1], b'/' | b'\\'));
+    if network_path {
+        let after = &rest[2..];
+        let after = if special {
+            after.trim_start_matches(|c| c == '/' || c == '\\')
+        } else {
+            after
+        };
+        return parse_authority_and_tail(&base.scheme, after, "", &None);
+    }
+
+    let (before_frag, fragment) = split_hash(rest);
+    let (ref_path, ref_query) = split_query(before_frag);
+    let ref_path = remove_tabs_newlines(ref_path);
+    let ref_query = ref_query.map(|q| remove_tabs_newlines(&q));
+    let fragment = fragment.map(|f| remove_tabs_newlines(&f));
+
+    let (path_raw, query) = if ref_path.is_empty() {
+        let query = match ref_query {
+            Some(q) => Some(q),
+            None => base.query.clone(),
+        };
+        (base.path.clone(), query)
+    } else if ref_path.starts_with('/') || (special && ref_path.starts_with('\\')) {
+        let p = if special {
+            ref_path.replace('\\', "/")
+        } else {
+            ref_path
+        };
+        (normalize_path(&p), ref_query)
+    } else {
+        let rel = if special {
+            ref_path.replace('\\', "/")
+        } else {
+            ref_path
+        };
+        let dir = match base.path.rfind('/') {
+            Some(idx) => &base.path[..=idx],
+            None => "/",
+        };
+        (normalize_path(&format!("{dir}{rel}")), ref_query)
+    };
+    let path = encode_str(&path_raw, EncodeSet::Path);
+    let query = query.map(|q| {
+        encode_str(
+            &q,
+            if special {
+                EncodeSet::SpecialQuery
+            } else {
+                EncodeSet::Query
+            },
+        )
+    });
+    let fragment = fragment.map(|f| encode_str(&f, EncodeSet::Fragment));
+    let mut u = base.clone();
+    u.path = path;
+    u.query = query;
+    u.fragment = fragment;
+    Ok(u)
+}
+
+fn parse_absolute(scheme: &str, rest: &str) -> Result<Url, UrlError> {
+    match scheme {
+        "file" => parse_file(rest, None),
+        s if is_special_scheme(s) => parse_special_absolute(s, rest),
+        s => parse_non_special(s, rest),
+    }
+}
+
+fn parse_special_absolute(scheme: &str, rest: &str) -> Result<Url, UrlError> {
+    // Special authority slashes/ignore-slashes: skip any leading '/' or '\'.
+    let trimmed = rest.trim_start_matches(|c| c == '/' || c == '\\');
+    parse_authority_and_tail(scheme, trimmed, "", &None)
+}
+
+fn parse_authority_and_tail(
+    scheme: &str,
+    after_slashes: &str,
+    default_user: &str,
+    default_pass: &Option<String>,
+) -> Result<Url, UrlError> {
+    let special = is_special_scheme(scheme);
+    let cut = after_slashes
+        .find(|c| matches!(c, '/' | '?' | '#') || (special && c == '\\'))
+        .unwrap_or(after_slashes.len());
+    let authority = &after_slashes[..cut];
+    let tail = &after_slashes[cut..];
+    let (username, password, host, port) = parse_authority(authority, scheme)?;
+    let (path_raw, query, fragment) = parse_tail_parts(tail, special);
+    let mut path = if path_raw.is_empty() {
+        if special {
+            "/".to_string()
+        } else {
+            String::new()
+        }
+    } else if path_raw.starts_with('/') {
+        normalize_path(&path_raw)
+    } else {
+        normalize_path(&format!("/{path_raw}"))
+    };
+    if path.is_empty() && (scheme == "foren" || scheme == "about") {
+        path = "/".to_string();
+    }
+    let path = encode_str(&path, EncodeSet::Path);
+    let (username, password) = if username.is_empty() && password.is_none() {
+        (default_user.to_string(), default_pass.clone())
+    } else {
+        (username, password)
+    };
+    let query = query.map(|q| {
+        encode_str(
+            &q,
+            if special {
+                EncodeSet::SpecialQuery
+            } else {
+                EncodeSet::Query
+            },
+        )
+    });
+    let fragment = fragment.map(|f| encode_str(&f, EncodeSet::Fragment));
+    Ok(Url {
+        scheme: scheme.to_string(),
+        host,
+        port,
+        path,
+        query,
+        fragment,
+        has_authority: true,
+        username,
+        password,
+        opaque_path: false,
+    })
+}
+
+fn parse_non_special(scheme: &str, rest: &str) -> Result<Url, UrlError> {
+    if let Some(after) = rest.strip_prefix("//") {
+        return parse_authority_and_tail(scheme, after, "", &None);
+    }
+    if rest.starts_with('/') {
+        let (path_raw, query, fragment) = parse_tail_parts(rest, false);
+        let path = encode_str(&normalize_path(&path_raw), EncodeSet::Path);
+        let query = query.map(|q| encode_str(&q, EncodeSet::Query));
+        let fragment = fragment.map(|f| encode_str(&f, EncodeSet::Fragment));
+        return Ok(Url {
+            scheme: scheme.to_string(),
+            host: String::new(),
+            port: None,
+            path,
+            query,
+            fragment,
+            has_authority: false,
+            username: String::new(),
+            password: None,
+            opaque_path: false,
+        });
+    }
+    // Opaque path.
+    let (before_frag, fragment) = split_hash(rest);
+    let (before_query, query) = split_query(before_frag);
+    let mut opaque = remove_tabs_newlines(before_query);
+    if query.is_some() || fragment.is_some() {
+        if opaque.ends_with(' ') {
+            opaque.pop();
+            opaque.push_str("%20");
+        }
+    }
+    let path = encode_str(&opaque, EncodeSet::Opaque);
+    let query = query.map(|q| encode_str(&remove_tabs_newlines(&q), EncodeSet::Query));
+    let fragment = fragment.map(|f| encode_str(&remove_tabs_newlines(&f), EncodeSet::Fragment));
+    Ok(Url {
+        scheme: scheme.to_string(),
+        host: String::new(),
+        port: None,
+        path,
+        query,
+        fragment,
+        has_authority: false,
+        username: String::new(),
+        password: None,
+        opaque_path: true,
+    })
+}
+
+fn parse_file(rest: &str, base: Option<&Url>) -> Result<Url, UrlError> {
+    let bytes = rest.as_bytes();
+    let two_slashes = bytes.len() >= 2
+        && matches!(bytes[0], b'/' | b'\\')
+        && matches!(bytes[1], b'/' | b'\\');
+    if two_slashes {
+        return parse_file_authority(rest, base);
+    }
+    let base_file = base.filter(|b| b.scheme == "file");
+    if let Some(base) = base_file {
+        if rest.is_empty() {
+            let mut u = base.clone();
+            u.fragment = None;
+            return Ok(u);
+        }
+        if let Some(frag) = rest.strip_prefix('#') {
+            let mut u = base.clone();
+            u.fragment = Some(encode_str(
+                &remove_tabs_newlines(frag),
+                EncodeSet::Fragment,
+            ));
+            return Ok(u);
+        }
+        if let Some(q) = rest.strip_prefix('?') {
+            let (q, frag) = split_hash(q);
+            let mut u = base.clone();
+            u.query = Some(encode_str(
+                &remove_tabs_newlines(q),
+                EncodeSet::SpecialQuery,
+            ));
+            u.fragment = frag.map(|f| encode_str(&remove_tabs_newlines(f), EncodeSet::Fragment));
+            return Ok(u);
+        }
+    }
+    let host_from_base = base_file.map(|b| b.host.clone()).unwrap_or_default();
+    let base_dir = base_file.map(|b| b.path.clone()).unwrap_or_default();
+    let base_drive = file_drive_prefix(&base_dir);
+    if let Some(after) = rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\')) {
+        let (path_raw, query, fragment) = parse_tail_parts(after, true);
+        let mut raw_path = format!("/{path_raw}");
+        if let Some(drive) = &base_drive {
+            if !path_starts_with_drive(&raw_path) {
+                raw_path = format!("{drive}{raw_path}");
+            }
+        }
+        let combined = normalize_file_path(&raw_path);
+        return build_file_url(host_from_base, combined, query, fragment);
+    }
+    let (path_raw, query, fragment) = parse_tail_parts(rest, true);
+    if is_windows_drive_prefix(&path_raw) {
+        let combined = normalize_file_path(&format!("/{path_raw}"));
+        return build_file_url(host_from_base, combined, query, fragment);
+    }
+    let combined = if rest.is_empty() || rest.starts_with('?') || rest.starts_with('#') {
+        let mut p = base_dir.clone();
+        if p.is_empty() {
+            p = "/".to_string();
+        }
+        normalize_file_path(&p)
+    } else if base_file.is_some() {
+        let dir = match base_dir.rfind('/') {
+            Some(idx) => &base_dir[..=idx],
+            None => "/",
+        };
+        normalize_file_path(&format!("{dir}{path_raw}"))
+    } else {
+        normalize_file_path(&format!("/{path_raw}"))
+    };
+    build_file_url(host_from_base, combined, query, fragment)
+}
+
+fn build_file_url(
+    host: String,
+    path: String,
+    query: Option<String>,
+    fragment: Option<String>,
+) -> Result<Url, UrlError> {
+    let query = query.map(|q| encode_str(&remove_tabs_newlines(&q), EncodeSet::SpecialQuery));
+    let fragment = fragment.map(|f| encode_str(&remove_tabs_newlines(&f), EncodeSet::Fragment));
+    Ok(Url {
+        scheme: "file".to_string(),
+        host,
+        port: None,
+        path: encode_str(&path, EncodeSet::Path),
+        query,
+        fragment,
+        has_authority: true,
+        username: String::new(),
+        password: None,
+        opaque_path: false,
+    })
+}
+
+fn parse_file_authority(rest: &str, _base: Option<&Url>) -> Result<Url, UrlError> {
+    let after = &rest[2..];
+    let cut = after
+        .find(|c| matches!(c, '/' | '\\' | '?' | '#'))
+        .unwrap_or(after.len());
+    let host_slice = &after[..cut];
+    let tail = &after[cut..];
+    let (path_raw, query, fragment) = parse_tail_parts(tail, true);
+    // A Windows drive letter in the host position is parsed as a drive path
+    // with an empty host (e.g. `file://C:/foo` -> `file:///C:/foo`).
+    if is_windows_drive_prefix(host_slice) {
+        let combined = normalize_file_path(&format!("/{host_slice}{path_raw}"));
+        return build_file_url(String::new(), combined, query, fragment);
+    }
+    if host_slice.contains('@') {
         return Err(UrlError::InvalidHost);
     }
+    if host_slice.contains(':') && !host_slice.starts_with('[') {
+        return Err(UrlError::InvalidHost);
+    }
+    let host = if host_slice.is_empty() || host_slice.eq_ignore_ascii_case("localhost") {
+        String::new()
+    } else {
+        let host = parse_host(host_slice, true, true)?;
+        if host.eq_ignore_ascii_case("localhost") {
+            String::new()
+        } else {
+            host
+        }
+    };
+    let path = if path_raw.is_empty() {
+        "/".to_string()
+    } else if path_raw.starts_with('/') {
+        normalize_file_path(&path_raw)
+    } else {
+        normalize_file_path(&format!("/{path_raw}"))
+    };
+    build_file_url(host, path, query, fragment)
+}
+
+fn is_drive_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && matches!(b[1], b':' | b'|')
+}
+
+fn file_drive_prefix(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let end = path[1..].find('/').map(|i| i + 1).unwrap_or(path.len());
+    let seg = &path[1..end];
+    if is_drive_segment(seg) {
+        Some(format!("/{}:", seg.as_bytes()[0] as char))
+    } else {
+        None
+    }
+}
+
+fn path_starts_with_drive(path: &str) -> bool {
+    path.starts_with('/') && file_drive_prefix(path).is_some()
+}
+
+fn normalize_file_path(raw: &str) -> String {
+    let mut path = raw.replace('\\', "/");
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+    let normalized = normalize_path_file(&path);
+    convert_drive_letter(&normalized).unwrap_or(normalized)
+}
+
+fn normalize_path_file(path: &str) -> String {
+    if path.is_empty() || !path.starts_with('/') {
+        return normalize_path(path);
+    }
+    let raw: Vec<&str> = path[1..].split('/').collect();
+    let last_idx = raw.len() - 1;
+    let mut segments: Vec<&str> = Vec::new();
+    for (idx, segment) in raw.iter().enumerate() {
+        let is_last = idx == last_idx;
+        match dot_segment_kind(segment) {
+            1 => {
+                if is_last {
+                    segments.push("");
+                }
+            }
+            2 => {
+                let at_drive_root =
+                    segments.len() == 1 && is_drive_segment(segments[0]);
+                if !segments.is_empty() && !at_drive_root {
+                    segments.pop();
+                }
+                if is_last {
+                    segments.push("");
+                }
+            }
+            _ => segments.push(segment),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&segments.join("/"));
+    out
+}
+
+fn convert_drive_letter(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let seg_start = if path.starts_with('/') { 1 } else { 0 };
+    if bytes.len() > seg_start + 1
+        && bytes[seg_start].is_ascii_alphabetic()
+        && bytes[seg_start + 1] == b'|'
+        && (bytes.len() == seg_start + 2 || bytes[seg_start + 2] == b'/')
+    {
+        let mut out = path.to_string();
+        out.replace_range(seg_start + 1..seg_start + 2, ":");
+        return Some(out);
+    }
+    None
+}
+
+fn is_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && matches!(b[1], b':' | b'|')
+        && (b.len() == 2 || matches!(b[2], b'/' | b'\\'))
+}
+
+fn parse_tail_parts(
+    tail: &str,
+    special: bool,
+) -> (String, Option<String>, Option<String>) {
+    let (before_frag, fragment) = split_hash(tail);
+    let (before_query, query) = split_query(before_frag);
+    let mut path = remove_tabs_newlines(before_query);
+    if special {
+        path = path.replace('\\', "/");
+    }
+    let query = query.map(|q| remove_tabs_newlines(&q));
+    let fragment = fragment.map(|f| remove_tabs_newlines(&f));
+    (path, query, fragment)
+}
+
+fn split_hash(s: &str) -> (&str, Option<&str>) {
+    match s.split_once('#') {
+        Some((a, b)) => (a, Some(b)),
+        None => (s, None),
+    }
+}
+
+fn split_query(s: &str) -> (&str, Option<String>) {
+    match s.split_once('?') {
+        Some((a, b)) => (a, Some(b.to_string())),
+        None => (s, None),
+    }
+}
+
+fn parse_authority(
+    authority: &str,
+    scheme: &str,
+) -> Result<(String, Option<String>, String, Option<u16>), UrlError> {
+    let special = is_special_scheme(scheme);
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((userinfo, hostport)) => (Some(userinfo), hostport),
         None => (None, authority),
@@ -577,10 +1299,10 @@ fn parse_authority(
     let (username, password) = match userinfo {
         Some(info) => match info.split_once(':') {
             Some((user, pass)) => (
-                encode_userinfo_part(user),
-                Some(encode_userinfo_part(pass)),
+                encode_str(user, EncodeSet::Userinfo),
+                Some(encode_str(pass, EncodeSet::Userinfo)),
             ),
-            None => (encode_userinfo_part(info), None),
+            None => (encode_str(info, EncodeSet::Userinfo), None),
         },
         None => (String::new(), None),
     };
@@ -607,79 +1329,362 @@ fn parse_authority(
         (hostport, None)
     };
 
-    if host_raw.is_empty() {
-        return Err(UrlError::InvalidHost);
-    }
-    if host_raw
-        .chars()
-        .any(|c| matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`'))
-    {
-        return Err(UrlError::InvalidHost);
-    }
-    let host = if host_raw.starts_with('[') {
-        if !host_raw.ends_with(']') {
+    let host = if host_raw.is_empty() {
+        if special && scheme != "file" {
             return Err(UrlError::InvalidHost);
         }
-        let inner = &host_raw[1..host_raw.len() - 1];
-        let addr = inner.parse::<std::net::Ipv6Addr>().map_err(|_| UrlError::InvalidHost)?;
-        format!("[{}]", addr)
+        if !special && (authority.contains('@') || port_str.is_some()) {
+            return Err(UrlError::InvalidHost);
+        }
+        String::new()
+    } else if scheme == "file" {
+        parse_host(host_raw, true, true)?
     } else {
-        host_raw.to_ascii_lowercase()
+        parse_host(host_raw, special, false)?
     };
 
     let port = match port_str {
         None | Some("") => None,
-        Some(p) => Some(p.parse::<u16>().map_err(|_| UrlError::InvalidPort)?),
+        Some(p) => Some(parse_port_text(p, scheme)?),
     };
-
     Ok((username, password, host, port))
 }
 
-/// Percent-encode unsafe bytes in a username/password while keeping common
-/// userinfo characters (including `:`, used by passwords) readable.
-fn encode_userinfo_part(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for &byte in input.as_bytes() {
-        let encode = byte <= 0x20
-            || byte == 0x7F
-            || byte >= 0x80
-            || matches!(
-                byte,
-                b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}' | b'/' | b'\\' | b'@' | b'|' | b'^'
-            );
-        if encode {
-            out.push('%');
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0F) as usize] as char);
-        } else {
-            out.push(byte as char);
-        }
+fn parse_port_text(p: &str, _scheme: &str) -> Result<u16, UrlError> {
+    if p.is_empty() {
+        return Err(UrlError::InvalidPort);
     }
-    out
+    if !p.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(UrlError::InvalidPort);
+    }
+    let value = p.parse::<u64>().map_err(|_| UrlError::InvalidPort)?;
+    if value > 65535 {
+        return Err(UrlError::InvalidPort);
+    }
+    Ok(value as u16)
 }
 
-fn parse_tail(tail: &str, has_authority: bool) -> (String, Option<String>, Option<String>) {
-    let (before_frag, fragment) = match tail.split_once('#') {
-        Some((a, b)) => (a, Some(b.to_string())),
-        None => (tail, None),
-    };
-    let (before_query, query) = match before_frag.split_once('?') {
-        Some((a, b)) => (a, Some(b.to_string())),
-        None => (before_frag, None),
-    };
-    let path = if before_query.is_empty() {
-        if has_authority {
-            "/".to_string()
-        } else {
-            String::new()
+fn split_host_port(value: &str) -> Option<(&str, Option<&str>)> {
+    if value.starts_with('[') {
+        let end = value.find(']')?;
+        let host = &value[..=end];
+        let rest = &value[end + 1..];
+        if rest.is_empty() {
+            return Some((host, None));
         }
-    } else if before_query.starts_with('/') {
-        normalize_path(before_query)
+        if let Some(p) = rest.strip_prefix(':') {
+            return Some((host, Some(p)));
+        }
+        return None;
+    }
+    match value.rsplit_once(':') {
+        Some((h, p)) => Some((h, Some(p))),
+        None => Some((value, None)),
+    }
+}
+
+fn has_port_colon(value: &str) -> bool {
+    if let Some(end) = value.find(']') {
+        value[end + 1..].contains(':')
     } else {
-        before_query.to_string()
+        value.contains(':')
+    }
+}
+
+fn normalize_localhost_if_file(host: String, scheme: &str) -> String {
+    if scheme == "file" && host.eq_ignore_ascii_case("localhost") {
+        String::new()
+    } else {
+        host
+    }
+}
+
+fn parse_host(raw: &str, special: bool, _is_file: bool) -> Result<String, UrlError> {
+    if raw.starts_with('[') {
+        if !raw.ends_with(']') {
+            return Err(UrlError::InvalidHost);
+        }
+        let inner = &raw[1..raw.len() - 1];
+        let addr = inner
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| UrlError::InvalidHost)?;
+        return Ok(format!("[{}]", addr));
+    }
+    if !special {
+        return parse_opaque_host(raw);
+    }
+    let bytes = percent_decode(raw);
+    let decoded = String::from_utf8(bytes).map_err(|_| UrlError::InvalidHost)?;
+    let ascii = domain_to_ascii(&decoded)?;
+    if ascii.is_empty() {
+        return Err(UrlError::InvalidHost);
+    }
+    if ends_in_a_number(&ascii) {
+        return parse_ipv4(&ascii);
+    }
+    // Forbidden domain code points.
+    if ascii.chars().any(forbidden_domain_code_point) {
+        return Err(UrlError::InvalidHost);
+    }
+    Ok(ascii)
+}
+
+fn parse_opaque_host(raw: &str) -> Result<String, UrlError> {
+    if raw.chars().any(forbidden_host_code_point) {
+        return Err(UrlError::InvalidHost);
+    }
+    Ok(encode_str(raw, EncodeSet::C0))
+}
+
+fn forbidden_host_code_point(c: char) -> bool {
+    matches!(
+        c,
+        '\0' | '\t' | '\n' | '\r' | ' ' | '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\'
+            | ']' | '^' | '|'
+    )
+}
+
+fn forbidden_domain_code_point(c: char) -> bool {
+    let cp = c as u32;
+    cp <= 0x1F
+        || c == ' '
+        || c == 0x7F as char
+        || matches!(c, '%' | '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|')
+}
+
+fn domain_to_ascii(domain: &str) -> Result<String, UrlError> {
+    // Basic UTS46 mapping adequate for common IDNA cases.
+    let mut mapped = String::new();
+    for c in domain.chars() {
+        let cp = c as u32;
+        if matches!(c, '\u{200C}' | '\u{200D}') {
+            return Err(UrlError::InvalidHost);
+        }
+        if c == '\u{FFFD}'
+            || (0xFDD0..=0xFDEF).contains(&cp)
+            || (cp & 0xFFFE) == 0xFFFE
+            || matches!(c, '\u{00A0}' | '\u{3000}' | '\u{2000}'..='\u{200A}')
+        {
+            mapped.push(' ');
+            continue;
+        }
+        match c {
+            '\u{3002}' | '\u{FF0E}' | '\u{FF61}' => mapped.push('.'),
+            '\u{00AD}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}' => {}
+            '\u{FF01}'..='\u{FF5E}' => {
+                let ascii = char::from_u32(c as u32 - 0xFEE0).unwrap_or(c);
+                mapped.push(ascii.to_ascii_lowercase());
+            }
+            '\u{1D400}'..='\u{1D6A3}' => {
+                let off = (cp - 0x1D400) % 52;
+                let ascii = if off < 26 { b'a' + off as u8 } else { b'A' + (off - 26) as u8 };
+                mapped.push((ascii as char).to_ascii_lowercase());
+            }
+            '\u{1D7CE}'..='\u{1D7FF}' => {
+                let off = (cp - 0x1D7CE) % 10;
+                mapped.push((b'0' + off as u8) as char);
+            }
+            _ => {
+                for lc in c.to_lowercase() {
+                    mapped.push(lc);
+                }
+            }
+        }
+    }
+    let mut labels = Vec::new();
+    for label in mapped.split('.') {
+        if label.is_empty() {
+            labels.push(String::new());
+            continue;
+        }
+        if label.starts_with("xn--") && !label.is_ascii() {
+            return Err(UrlError::InvalidHost);
+        }
+        if label.is_ascii() {
+            labels.push(label.to_string());
+        } else {
+            let mut encoded = punycode_encode(label).ok_or(UrlError::InvalidHost)?;
+            encoded.insert_str(0, "xn--");
+            labels.push(encoded);
+        }
+    }
+    Ok(labels.join("."))
+}
+
+fn punycode_encode(input: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    const SKEW: u32 = 38;
+    const DAMP: u32 = 700;
+    const INITIAL_BIAS: u32 = 72;
+    const INITIAL_N: u32 = 128;
+    fn adapt(mut delta: u32, numpoints: u32, firsttime: bool) -> u32 {
+        delta = if firsttime { delta / DAMP } else { delta / 2 };
+        delta += delta / numpoints;
+        let mut k = 0;
+        while delta > ((BASE - TMIN) * TMAX) / 2 {
+            delta /= BASE - TMIN;
+            k += BASE;
+        }
+        k + (((BASE - TMIN + 1) * delta) / (delta + SKEW))
+    }
+    fn digit(d: u32) -> char {
+        if d < 26 {
+            (b'a' + d as u8) as char
+        } else {
+            (b'0' + (d - 26) as u8) as char
+        }
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut output: String = chars.iter().filter(|c| c.is_ascii()).collect();
+    let b = output.len() as u32;
+    if b > 0 {
+        output.push('-');
+    }
+    let mut n = INITIAL_N;
+    let mut delta: u32 = 0;
+    let mut bias = INITIAL_BIAS;
+    let mut h = b;
+    let total = chars.len() as u32;
+    while h < total {
+        let m = chars
+            .iter()
+            .map(|&c| c as u32)
+            .filter(|&c| c >= n)
+            .min()?;
+        delta = delta.checked_add((m - n).checked_mul(h + 1)?)?;
+        n = m;
+        for &c in &chars {
+            let cp = c as u32;
+            if cp < n {
+                delta = delta.checked_add(1)?;
+            } else if cp == n {
+                let mut q = delta;
+                let mut k = BASE;
+                loop {
+                    let t = if k <= bias {
+                        TMIN
+                    } else if k >= bias + TMAX {
+                        TMAX
+                    } else {
+                        k - bias
+                    };
+                    if q < t {
+                        break;
+                    }
+                    let _ = t;
+                    output.push(digit(t + (q - t) % (BASE - t)));
+                    q = (q - t) / (BASE - t);
+                    k += BASE;
+                }
+                output.push(digit(q));
+                bias = adapt(delta, h + 1, h == b);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    Some(output)
+}
+
+fn ends_in_a_number(domain: &str) -> bool {
+    if domain.is_empty() {
+        return false;
+    }
+    let mut parts: Vec<&str> = domain.split('.').collect();
+    if parts.last() == Some(&"") {
+        parts.pop();
+    }
+    let Some(last) = parts.last().copied() else {
+        return false;
     };
-    (path, query, fragment)
+    if last.is_empty() {
+        return false;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
+        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+    }
+    parse_ipv4_number(last).is_ok()
+}
+
+fn parse_ipv4_number(part: &str) -> Result<u64, UrlError> {
+    if part.is_empty() {
+        return Err(UrlError::InvalidHost);
+    }
+    let (digits, radix) = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        (hex, 16)
+    } else if part.len() >= 2 && part.starts_with('0') {
+        (&part[1..], 8)
+    } else {
+        (part, 10)
+    };
+    if digits.is_empty() {
+        return Ok(0);
+    }
+    let mut value: u64 = 0;
+    for b in digits.bytes() {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u64,
+            b'a'..=b'f' => (b - b'a' + 10) as u64,
+            b'A'..=b'F' => (b - b'A' + 10) as u64,
+            _ => return Err(UrlError::InvalidHost),
+        };
+        if digit >= radix as u64 {
+            return Err(UrlError::InvalidHost);
+        }
+        value = value
+            .checked_mul(radix as u64)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or(UrlError::InvalidHost)?;
+    }
+    Ok(value)
+}
+
+fn parse_ipv4(domain: &str) -> Result<String, UrlError> {
+    let mut parts: Vec<&str> = domain.split('.').collect();
+    if parts.last() == Some(&"") {
+        parts.pop();
+    }
+    if parts.is_empty() || parts.len() > 4 {
+        return Err(UrlError::InvalidHost);
+    }
+    let mut numbers = Vec::with_capacity(parts.len());
+    for part in &parts {
+        numbers.push(parse_ipv4_number(part)?);
+    }
+    let last = *numbers.last().unwrap();
+    for &n in &numbers[..numbers.len() - 1] {
+        if n > 255 {
+            return Err(UrlError::InvalidHost);
+        }
+    }
+    let max_last = 256u64.pow((5 - numbers.len()) as u32);
+    if last >= max_last {
+        return Err(UrlError::InvalidHost);
+    }
+    let mut ipv4 = last;
+    for (i, n) in numbers[..numbers.len() - 1].iter().enumerate() {
+        ipv4 += n << (8 * (3 - i));
+    }
+    if ipv4 > u32::MAX as u64 {
+        return Err(UrlError::InvalidHost);
+    }
+    let v = ipv4 as u32;
+    Ok(format!(
+        "{}.{}.{}.{}",
+        (v >> 24) & 0xff,
+        (v >> 16) & 0xff,
+        (v >> 8) & 0xff,
+        v & 0xff
+    ))
 }
 
 fn dot_segment_kind(segment: &str) -> u8 {
@@ -704,13 +1709,11 @@ fn normalize_path(path: &str) -> String {
     for (idx, segment) in raw.iter().enumerate() {
         let is_last = idx == last_idx;
         match dot_segment_kind(segment) {
-            // Single dot: keep a trailing slash when it ends the path.
             1 => {
                 if is_last {
                     segments.push("");
                 }
             }
-            // Double dot: drop the previous segment (never above root).
             2 => {
                 if !segments.is_empty() {
                     segments.pop();
@@ -719,8 +1722,6 @@ fn normalize_path(path: &str) -> String {
                     segments.push("");
                 }
             }
-            // Regular (including empty) segments are preserved so repeated
-            // slashes in the path survive normalization.
             _ => segments.push(segment),
         }
     }
@@ -805,10 +1806,7 @@ mod tests {
             Url::parse("http://example.com:99999/x"),
             Err(UrlError::InvalidPort)
         ));
-        assert!(matches!(
-            Url::parse("http:///path"),
-            Err(UrlError::InvalidHost)
-        ));
+        assert!(matches!(Url::parse("http:///"), Err(UrlError::InvalidHost)));
     }
 
     #[test]
@@ -941,11 +1939,11 @@ mod tests {
         assert_eq!(url.query.as_deref(), Some("x=%20&y=a=b&z=a+b"));
         assert_eq!(url.fragment.as_deref(), Some("f%2Fg"));
 
-        // Control characters are encoded too; special queries encode apostrophes.
+        // Tabs and newlines are stripped globally; special queries encode apostrophes.
         let url = Url::parse("https://example.com/a\tb?q=x\ny#z\rw").unwrap();
-        assert_eq!(url.path, "/a%09b");
-        assert_eq!(url.query.as_deref(), Some("q=x%0Ay"));
-        assert_eq!(url.fragment.as_deref(), Some("z%0Dw"));
+        assert_eq!(url.path, "/ab");
+        assert_eq!(url.query.as_deref(), Some("q=xy"));
+        assert_eq!(url.fragment.as_deref(), Some("zw"));
         assert_eq!(
             Url::parse("https://example.com/?q=it's")
                 .unwrap()
@@ -1028,8 +2026,8 @@ mod tests {
 
         let url = Url::parse("http://u:p:q@example.com/").unwrap();
         assert_eq!(url.username, "u");
-        assert_eq!(url.password.as_deref(), Some("p:q"));
-        assert_eq!(url.to_string(), "http://u:p:q@example.com/");
+        assert_eq!(url.password.as_deref(), Some("p%3Aq"));
+        assert_eq!(url.to_string(), "http://u:p%3Aq@example.com/");
     }
 
     #[test]
@@ -1147,7 +2145,7 @@ mod tests {
         let url = Url::parse("http://user:@example.com/").unwrap();
         assert_eq!(url.username, "user");
         assert_eq!(url.password.as_deref(), Some(""));
-        assert_eq!(url.to_string(), "http://user:@example.com/");
+        assert_eq!(url.to_string(), "http://user@example.com/");
 
         let url = Url::parse("http://:secret@example.com/").unwrap();
         assert!(url.username.is_empty());
@@ -1322,9 +2320,9 @@ mod tests {
         assert_eq!(url.to_string(), "file:///home/user/index.html");
 
         let url = Url::parse("file://localhost/tmp/a.txt").unwrap();
-        assert_eq!(url.host, "localhost");
+        assert_eq!(url.host, "");
         assert_eq!(url.path, "/tmp/a.txt");
-        assert_eq!(url.to_string(), "file://localhost/tmp/a.txt");
+        assert_eq!(url.to_string(), "file:///tmp/a.txt");
 
         let url = Url::parse("file:/tmp/a.txt").unwrap();
         assert_eq!(url.host, "");
@@ -1360,8 +2358,8 @@ mod tests {
         assert_eq!(data.to_string(), "data:text/html,<h1>Hi</h1>");
 
         let spaced = Url::parse("data:text/plain,hello world").unwrap();
-        assert_eq!(spaced.path, "text/plain,hello%20world");
-        assert_eq!(spaced.to_string(), "data:text/plain,hello%20world");
+        assert_eq!(spaced.path, "text/plain,hello world");
+        assert_eq!(spaced.to_string(), "data:text/plain,hello world");
 
         let blob = Url::parse("blob:https://example.com/550e8400-e29b-41d4-a716#frag").unwrap();
         assert_eq!(blob.scheme, "blob");
@@ -1449,7 +2447,7 @@ mod tests {
         );
         assert_eq!(
             base.join("http:relative").unwrap().to_string(),
-            "http://relative/"
+            "http://example.com/a/b/relative"
         );
     }
 

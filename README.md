@@ -36,7 +36,7 @@ cargo run --example dump -- https://example.com/   # fetch a page and print layo
 
 ## Versioning
 
-The crate version tracks the Foren browser release it belongs to (currently `0.45.0`). Foren is pre-1.0; `1.0` is reserved for the release where 99% of the web works correctly.
+The crate version tracks the Foren browser release it belongs to (currently `0.46.0`). Foren is pre-1.0; `1.0` is reserved for the release where 99% of the web works correctly.
 
 ## License
 
